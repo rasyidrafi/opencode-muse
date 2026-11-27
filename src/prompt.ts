@@ -97,8 +97,12 @@ export function fullConversationText(prompt: LanguageModelV3Prompt): string {
       if (message.content.length > 0) parts.push(message.content);
       continue;
     }
-    // Assistant answers are part of the conversation the fresh session must
-    // see; only the text carries over (tool calls replay live via the bridge).
+    // Preserve tool outcomes when reconstructing a native session.
+    if (message.role === "tool" || message.role === "assistant") {
+      for (const part of message.content) {
+        if (part.type === "tool-call" || part.type === "tool-result") parts.push(JSON.stringify(part));
+      }
+    }
     if (message.role === "assistant") {
       const text = textOfContent(message.content);
       if (text.length > 0) parts.push(text);

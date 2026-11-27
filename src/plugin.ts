@@ -169,13 +169,12 @@ export const MusePlugin = Plugin.define({
       async (event) => {
         if (event.model.providerID !== PROVIDER_ID) return;
         event.headers[HEADERS.kind] = event.kind;
-        if (event.kind !== "primary") return;
-        event.headers[HEADERS.session] = event.sessionID;
+        if (event.kind === "primary") event.headers[HEADERS.session] = event.sessionID;
         try {
           const session = await ctx.session.get({ sessionID: event.sessionID });
           event.headers[HEADERS.directory] = session.location.directory;
           const fork = (session as { fork?: { sessionID?: string } }).fork;
-          if (fork?.sessionID) event.headers[HEADERS.forkSource] = fork.sessionID;
+          if (event.kind === "primary" && fork?.sessionID) event.headers[HEADERS.forkSource] = fork.sessionID;
         } catch {
           // Keep the default directory.
         }

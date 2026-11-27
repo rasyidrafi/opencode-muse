@@ -91,6 +91,7 @@ export class LiveSession {
   private stepAborted = false;
   private stepEnded = false;
   private lastPromptLength = 0;
+  promptSnapshot: string[] | null = null;
   private counter = 0;
   private toolDefs: ToolDefinition[] | null = null;
   private parkTimer: ReturnType<typeof setTimeout> | null = null;
@@ -429,6 +430,7 @@ export class MuseSessionRegistry {
   private toolSeq = 0;
   /** Sessions currently being opened; concurrent `get()` calls share one. */
   private readonly inflight = new Map<string, Promise<LiveSession>>();
+  private readonly freshInflight = new Set<string>();
 
   constructor(adapter: MuseHarnessAdapter, store?: SessionStore) {
     this.adapter = adapter;
@@ -459,30 +461,43 @@ export class MuseSessionRegistry {
     resumeFrom?: string,
     model?: string,
     tools?: ReadonlyArray<ToolDefinition>,
+    forceFresh = false,
   ): Promise<LiveSession> {
+    const running = this.inflight.get(openCodeSessionId);
+    if (running) {
+      if (forceFresh && !this.freshInflight.has(openCodeSessionId)) {
+        await running.catch(() => undefined);
+        return this.get(openCodeSessionId, cwd, resumeFrom, model, tools, true);
+      }
+      const live = await running;
+      if (tools !== undefined) live.setToolDefs(tools);
+      return live;
+    }
     const existing = this.sessions.get(openCodeSessionId);
-    if (existing) {
+    if (existing && existing.muse.info.status !== "stopped" && !forceFresh) {
       if (model !== undefined) await existing.setModel(model);
       // The tool catalog belongs to the owning request, not the registry: a
       // later request for another session must not change what this one lists.
       if (tools !== undefined) existing.setToolDefs(tools);
       return existing;
     }
-    const running = this.inflight.get(openCodeSessionId);
-    if (running) {
-      const live = await running;
-      if (tools !== undefined) live.setToolDefs(tools);
-      return live;
-    }
     // Check-then-create is async (storage, then the host), so without an
     // in-flight entry two concurrent callers open two native sessions and
     // only the last is tracked. Share one opening instead.
-    const task = this.open(openCodeSessionId, cwd, resumeFrom, model, tools);
+    const task = (async () => {
+      if (existing) {
+        this.sessions.delete(openCodeSessionId);
+        await existing.close();
+      }
+      return this.open(openCodeSessionId, cwd, resumeFrom, model, tools, forceFresh);
+    })();
     this.inflight.set(openCodeSessionId, task);
+    if (forceFresh) this.freshInflight.add(openCodeSessionId);
     try {
       return await task;
     } finally {
       this.inflight.delete(openCodeSessionId);
+      this.freshInflight.delete(openCodeSessionId);
     }
   }
 
@@ -492,8 +507,9 @@ export class MuseSessionRegistry {
     resumeFrom?: string,
     model?: string,
     tools?: ReadonlyArray<ToolDefinition>,
+    forceFresh = false,
   ): Promise<LiveSession> {
-    const own = await this.store?.get(openCodeSessionId);
+    const own = forceFresh ? undefined : await this.store?.get(openCodeSessionId);
     // A fork never reattaches to the source's native session; it starts fresh
     // and its first turn carries the full conversation as text.
     const seedFull = own === undefined && resumeFrom !== undefined;
@@ -526,7 +542,7 @@ export class MuseSessionRegistry {
       toolBridge: bridge,
     });
     live = new LiveSession(openCodeSessionId, muse as MuseHarnessSession);
-    if (seedFull) live.requestFullSeed();
+    if (seedFull || forceFresh || (own !== undefined && !live.muse.didResume)) live.requestFullSeed();
     if (tools !== undefined) live.setToolDefs(tools);
     this.sessions.set(openCodeSessionId, live);
     if (this.store) {
@@ -594,6 +610,7 @@ export class MuseSessionRegistry {
       signal?.addEventListener("abort", onAbort, { once: true });
     });
     try {
+      signal?.throwIfAborted();
       const terminal = (async () => {
         for await (const event of session.subscribe()) {
           events.push(event);

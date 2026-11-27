@@ -31,6 +31,15 @@ export const INSTRUCTIONS_OPTION = "museInstructions";
 /** Mirrors OpenCode's `SessionRequestKind`: only `primary` drives the live turn. */
 export type RequestKind = "primary" | "compaction" | "title" | "generate";
 
+function promptFingerprint(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => {
+    if (item && typeof item === "object" && !Array.isArray(item) && !(item instanceof Uint8Array)) {
+      return Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)));
+    }
+    return item;
+  });
+}
+
 /** Convert an AI SDK tool result into the harness bridge shape. */
 export function toToolResult(result: ToolResult): HarnessToolResult {
   const output = result.output as Record<string, unknown> | undefined;
@@ -141,15 +150,14 @@ export class MuseLanguageModel implements LanguageModelV3 {
 
     let live = await this.registry.get(sessionID, directory, forkSource, this.modelId, toolDefs);
     let reseed = false;
-    if (!live.isFresh && options.prompt.length < live.promptLength) {
+    const snapshot = options.prompt.map(promptFingerprint);
+    const changedPrefix = live.promptSnapshot !== null &&
+      live.promptSnapshot.some((message, index) => snapshot[index] !== message);
+    if (!live.isFresh && (options.prompt.length < live.promptLength || changedPrefix)) {
       // OpenCode rewrote the history (compaction, rewind): the native session
       // still holds the old context, so recycle it and reseed from the full
-      // prompt below. Only a shorter prompt triggers this; an equal-length
-      // rewrite would also leave stale context, but detecting it needs a
-      // content comparison the provider does not retain, and OpenCode's
-      // rewrites (compaction, rewind) shorten the history.
-      await this.registry.close(sessionID);
-      live = await this.registry.get(sessionID, directory, forkSource, this.modelId, toolDefs);
+      // prompt below.
+      live = await this.registry.get(sessionID, directory, forkSource, this.modelId, toolDefs, true);
       reseed = true;
     }
     if (live.isFresh) {
@@ -167,7 +175,9 @@ export class MuseLanguageModel implements LanguageModelV3 {
     }
 
     // Deliver a new user message: start a turn, or steer the running one.
-    const turn = latestUserTurn(fresh);
+    const fullSeed = live.takeFullSeed() || reseed;
+    const turn = latestUserTurn(fullSeed ? options.prompt : fresh);
+    if (fullSeed && (!turn || live.hasActiveTurn)) live.requestFullSeed();
     if (turn) {
       const running = live.hasActiveTurn ? live.activeTurnId : null;
       if (running !== null) {
@@ -203,31 +213,42 @@ export class MuseLanguageModel implements LanguageModelV3 {
         // After a history rewrite the fresh native session has seen nothing,
         // so seed it with the whole condensed conversation, not just the
         // delta. A forked session is in the same position on its first turn.
-        const seedFull = reseed || live.takeFullSeed();
+        const seedFull = fullSeed;
         const body = seedFull ? fullConversationText(options.prompt) : turn.text;
         const attachments = seedFull ? allImages(options.prompt) : turn.images;
         const text = live.prependPreamble(preamble) && preamble.length > 0
           ? `${preamble}\n\n${body}`
           : body;
         const turnId = `muse_turn_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-        await live.muse.startTurn({
-          turnId,
-          message: {
-            content: [
-              ...(text.length > 0 ? [{ type: "text" as const, text }] : []),
-              ...attachments.map((image) => ({
-                type: "image" as const,
-                mediaType: image.mediaType,
-                data: image.data,
-              })),
-            ],
-          },
-        });
         live.setActiveTurn(true, turnId);
+        try {
+          await live.muse.startTurn({
+            turnId,
+            message: {
+              content: [
+                ...(text.length > 0 ? [{ type: "text" as const, text }] : []),
+                ...attachments.map((image) => ({
+                  type: "image" as const,
+                  mediaType: image.mediaType,
+                  data: image.data,
+                })),
+              ],
+            },
+          });
+        } catch (error) {
+          live.setActiveTurn(false);
+          if (fullSeed) live.requestFullSeed();
+          if (reseed) {
+            live.promptSnapshot = snapshot;
+            live.promptLength = options.prompt.length;
+          }
+          throw error;
+        }
       }
     }
 
     live.promptLength = options.prompt.length;
+    live.promptSnapshot = snapshot;
 
     // Cancelling the step must stop Muse: a native turn left running would keep
     // producing events, and its finish would leak into the next step.
@@ -275,13 +296,15 @@ export class MuseLanguageModel implements LanguageModelV3 {
       // Compaction and generate summarize the whole conversation. Assistant
       // turns carry the work being summarized; skipping them (as system/user
       // only filtering did) produces summaries that omit what Muse did.
-      if (message.role !== "system" && message.role !== "user" && message.role !== "assistant") continue;
       if (typeof message.content === "string") {
         content.push({ type: "text", text: message.content });
         continue;
       }
       for (const part of message.content) {
         if (part.type === "text") content.push({ type: "text", text: part.text });
+        else if (part.type === "tool-call" || part.type === "tool-result") {
+          content.push({ type: "text", text: JSON.stringify(part) });
+        }
       }
     }
     void kind;

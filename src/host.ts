@@ -155,6 +155,12 @@ export class MuseHost {
       spawned.exited,
     );
     host.startRouting();
+    void host.exited.then(() => {
+      if (host.closed) return;
+      for (const sink of host.sinks.values()) {
+        sink.handleNotification({ method: "host/exited", params: {} });
+      }
+    });
     return host;
   }
 

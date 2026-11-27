@@ -229,6 +229,9 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
   >();
   private closing: Promise<void> | null = null;
   private closed = false;
+  private resumed = false;
+  private startingTurn = false;
+  private earlyNotifications: MuseNotification[] = [];
   private sessionInfo: HarnessSessionInfo;
 
   private constructor(
@@ -295,6 +298,7 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
       });
 
     let result: Record<string, unknown>;
+    let resumed = false;
     try {
       if (input.resumeSessionId !== undefined) {
         try {
@@ -307,6 +311,7 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
             },
             { commandId },
           );
+          resumed = true;
         } catch {
           // The retained session is gone (pruned, or a different host).
           result = await startFresh();
@@ -336,6 +341,7 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
       input.toolBridge,
       bridgeServer,
     );
+    created.resumed = resumed;
     host.registerSink(created);
     created.emit({ type: "session.updated", session: created.info });
     return created;
@@ -376,6 +382,11 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     return this.nativeId;
   }
 
+  /** Whether creation successfully reattached to retained native history. */
+  get didResume(): boolean {
+    return this.resumed;
+  }
+
   /** Latest `session/contextUsage` for this session, if the host sent one. */
   get contextUsage(): ContextUsage | null {
     return this.lastContextUsage;
@@ -400,7 +411,10 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
   }
 
   private resolveTurnId(nativeTurnId: unknown): string {
-    if (typeof nativeTurnId !== "string") return "";
+    if (typeof nativeTurnId !== "string") {
+      const active = [...this.turns.values()].filter((entry) => !entry.terminal);
+      return active.length === 1 ? active[0]!.turn.id : "";
+    }
     return this.nativeToHost.get(nativeTurnId) ?? nativeTurnId;
   }
 
@@ -412,15 +426,28 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
 
   async startTurn(input: import("./contract/index.js").StartTurnInput): Promise<HarnessTurn> {
     this.assertOpen();
+    if (this.startingTurn) {
+      throw new HarnessError({ code: "invalid_input", adapterId: ADAPTER_ID, message: "A turn is already starting" });
+    }
     const commandId = this.host.connection.mintCommandId();
-    const result = await this.host.connection.command(
+    this.startingTurn = true;
+    let result: Record<string, unknown>;
+    try {
+      result = await this.host.connection.command(
       "turn/start",
       {
         sessionId: this.nativeId,
         input: toTurnInputParts(input.message),
       },
       { commandId },
-    );
+      );
+    } catch (error) {
+      this.startingTurn = false;
+      // Without an acknowledgement there is no reliable mapping from the
+      // native turn id to the caller's id. Do not publish orphaned events.
+      this.earlyNotifications = [];
+      throw error;
+    }
     const nativeTurnId =
       typeof result?.turnId === "string" ? result.turnId : commandId;
     this.hostToNative.set(input.turnId, nativeTurnId);
@@ -438,6 +465,8 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
       completedAt: null,
     };
     this.turns.set(input.turnId, { turn, terminal: false });
+    this.startingTurn = false;
+    for (const notification of this.earlyNotifications.splice(0)) this.handleNotification(notification);
     return turn;
   }
 
@@ -531,7 +560,9 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
         userInputId: request.id,
         answers,
       });
+      return;
     }
+    throw new HarnessError({ code: "invalid_input", adapterId: ADAPTER_ID, message: `Unsupported runtime request kind ${request.kind}` });
   }
 
   private toUserInputAnswers(input: HarnessRequestResponse): Array<Record<string, unknown>> {
@@ -613,6 +644,10 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
 
   handleNotification(notification: MuseNotification): void {
     if (this.closed) return;
+    if (this.startingTurn) {
+      this.earlyNotifications.push(notification);
+      return;
+    }
     const params = notification.params ?? {};
     switch (notification.method) {
       case "turn/started":
@@ -659,6 +694,9 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
         break;
       case "session/closed":
         this.onSessionClosed(params);
+        break;
+      case "host/exited":
+        this.onHostExited();
         break;
       default:
         break;
@@ -978,6 +1016,21 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
   }
 
   private onSessionClosed(_params: Record<string, unknown>): void {
+    this.failActiveTurns("Muse session closed");
+  }
+
+  private onHostExited(): void {
+    this.failActiveTurns("Muse host exited");
+  }
+
+  private failActiveTurns(message: string): void {
+    for (const active of this.turns.values()) {
+      if (active.terminal) continue;
+      this.settleTurnItems(active);
+      active.terminal = true;
+      active.turn = { ...active.turn, status: "failed", completedAt: now() };
+      this.emit({ type: "turn.terminal", turn: active.turn, failure: toFailure(new Error(message)) });
+    }
     this.updateSession("stopped");
   }
 
@@ -1011,7 +1064,7 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
       }
     }
     for (const request of this.requests.values()) {
-      if (request.turnId !== active.turn.id) continue;
+      if (request.turnId !== active.turn.id && request.turnId !== "") continue;
       if (request.status === "pending") {
         const settled: HarnessRuntimeRequest = {
           ...request,

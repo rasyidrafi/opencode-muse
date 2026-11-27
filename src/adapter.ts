@@ -75,7 +75,16 @@ export class MuseHarnessAdapter implements HarnessAdapter {
     if (!this.hostPromise) {
       this.hostPromise = MuseHost.spawn(this.hostOptions).then((host) => {
         this.host = host;
+        void host.exited.then(() => {
+          if (this.host === host) {
+            this.host = undefined;
+            this.hostPromise = undefined;
+          }
+        });
         return host;
+      }).catch((error) => {
+        this.hostPromise = undefined;
+        throw error;
       });
     }
     return this.hostPromise;

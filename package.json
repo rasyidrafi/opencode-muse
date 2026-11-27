@@ -1,6 +1,6 @@
 {
   "name": "@rasyid_rafi/opencode-muse",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "description": "Run Muse Code inside OpenCode as a LanguageModelV3 provider",
   "license": "MIT",
   "type": "module",
@@ -24,7 +24,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "bun test",
-    "test:unit": "MUSE_LIVE=0 bun test test/lifecycle.test.ts test/replay.test.ts test/usage.test.ts test/contributor-models.test.ts test/review-fixes.test.ts",
+    "test:unit": "MUSE_LIVE=0 bun test test/lifecycle.test.ts test/replay.test.ts test/usage.test.ts test/contributor-models.test.ts test/review-fixes.test.ts test/review-regressions.test.ts",
     "check": "tsc --noEmit -p tsconfig.json && bun test",
     "prepublishOnly": "npm run build"
   },
