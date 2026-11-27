@@ -15,7 +15,11 @@ const tools = [
   },
 ];
 
-describe("tool bridge", () => {
+// The tool bridge round-trips through a real `muse serve` host. It runs by
+// default; `MUSE_LIVE=0` skips it so unit coverage runs in isolation.
+const live = process.env.MUSE_LIVE === "0" ? describe.skip : describe;
+
+live("tool bridge", () => {
   test(
     "Muse calls an OpenCode tool through the per-session MCP server",
     async () => {

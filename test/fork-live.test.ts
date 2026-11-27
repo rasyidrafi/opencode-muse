@@ -28,7 +28,11 @@ async function runTurn(
   return events;
 }
 
-describe("fork", () => {
+// Live-host tests need `muse serve` and a signed-in CLI. They run by
+// default; `MUSE_LIVE=0` skips them so unit coverage runs in isolation.
+const live = process.env.MUSE_LIVE === "0" ? describe.skip : describe;
+
+live("fork", () => {
   test(
     "a fork is an independent native session that leaves the source usable",
     async () => {

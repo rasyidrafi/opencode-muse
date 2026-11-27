@@ -47,6 +47,22 @@ class EventBus {
   }
 
   subscribe(): AsyncIterable<HarnessEvent> {
+    // A subscriber arriving after close must observe the end, not hang on a
+    // notification that never fires.
+    if (this.closed) {
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            async next(): Promise<IteratorResult<HarnessEvent>> {
+              return { done: true, value: undefined };
+            },
+            async return(): Promise<IteratorResult<HarnessEvent>> {
+              return { done: true, value: undefined };
+            },
+          };
+        },
+      };
+    }
     const consumer: EventConsumer = { queue: [], notify: null, closed: false };
     this.consumers.add(consumer);
     const consumers = this.consumers;
@@ -245,6 +261,9 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
     host: SessionHost,
     input: CreateSessionInput,
   ): Promise<MuseHarnessSession> {
+    // `signal` is a best-effort precheck: the host commands below do not
+    // accept cancellation, so creation cannot be aborted once started.
+    if (input.signal?.aborted) throw new Error("aborted");
     const commandId = host.connection.mintCommandId();
     const bridgeServer = input.toolBridge
       ? await startToolBridgeServer(input.toolBridge)
@@ -276,23 +295,29 @@ export class MuseHarnessSession implements HarnessSession, NotificationSink {
       });
 
     let result: Record<string, unknown>;
-    if (input.resumeSessionId !== undefined) {
-      try {
-        result = await host.connection.command(
-          "session/resume",
-          {
-            sessionId: input.resumeSessionId,
-            ...(input.model ? { modelId: input.model } : {}),
-            ...(config === undefined ? {} : { config }),
-          },
-          { commandId },
-        );
-      } catch {
-        // The retained session is gone (pruned, or a different host).
-        result = await startFresh();
+    try {
+      if (input.resumeSessionId !== undefined) {
+        try {
+          result = await host.connection.command(
+            "session/resume",
+            {
+              sessionId: input.resumeSessionId,
+              ...(input.model ? { modelId: input.model } : {}),
+              ...(config === undefined ? {} : { config }),
+            },
+            { commandId },
+          );
+        } catch {
+          // The retained session is gone (pruned, or a different host).
+          result = await startFresh();
+        }
+      } else {
+        result = await host.connection.command("session/start", startParams(), { commandId });
       }
-    } else {
-      result = await host.connection.command("session/start", startParams(), { commandId });
+    } catch (error) {
+      // The loopback server is ours; a failed start/resume must not leak it.
+      await bridgeServer?.close();
+      throw error;
     }
 
     const session = result?.session as Record<string, unknown> | undefined;

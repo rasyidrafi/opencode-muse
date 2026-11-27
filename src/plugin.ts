@@ -185,6 +185,8 @@ export const MusePlugin = Plugin.define({
 
     // Muse retries model failures itself. Replaying the whole turn here would
     // also retry permanent errors, and the native turn cannot survive a replay.
+    // Deliberately scoped: transient transport errors (429/quota) are Muse's
+    // to retry; OpenCode must not replay the turn on top of that.
     await ctx.session.hook(
       "retry",
       async (event) => {

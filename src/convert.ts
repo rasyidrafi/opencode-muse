@@ -52,6 +52,21 @@ export class StreamConverter {
           parts.push({ type: "text-end", id: this.textId });
           this.textOpen = false;
           this.textId = null;
+          break;
+        }
+        if (!this.textOpen && event.message.role === "assistant") {
+          // A completed message with no preceding delta (e.g. a served-
+          // from-cache turn) still carries text; without this it is lost.
+          const text = event.message.content
+            .filter((block) => block.type === "text")
+            .map((block) => block.text)
+            .join("");
+          if (text.length > 0) {
+            const id = `text-${event.message.id}`;
+            parts.push({ type: "text-start", id });
+            parts.push({ type: "text-delta", id, delta: text });
+            parts.push({ type: "text-end", id });
+          }
         }
         break;
       }

@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { MuseHarnessAdapter, MuseHarnessSession } from "../src/index.js";
 
-describe("model selection", () => {
+// Live-host tests need `muse serve` and a signed-in CLI. They run by
+// default; `MUSE_LIVE=0` skips them so unit coverage runs in isolation.
+const live = process.env.MUSE_LIVE === "0" ? describe.skip : describe;
+
+live("model selection", () => {
   test(
     "the requested model reaches the session and can be switched",
     async () => {

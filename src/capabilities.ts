@@ -31,6 +31,9 @@ export const MUSE_CAPABILITIES: HarnessCapabilities = {
     emitsTurnCompleted: true,
     supportsInterrupt: true,
     supportsSteering: true,
+    // Mid-turn input is steered into the running turn (or starts a new one),
+    // not queued behind it: the flag mirrors the reference provider, where
+    // OpenCode may deliver input while a turn runs.
     supportsQueuedMessages: true,
     terminalStatusQuality: "strong",
   },

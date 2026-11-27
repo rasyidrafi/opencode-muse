@@ -92,6 +92,7 @@ export class LiveSession {
   private stepEnded = false;
   private lastPromptLength = 0;
   private counter = 0;
+  private toolDefs: ToolDefinition[] | null = null;
   private parkTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private stepUsage: Usage = {};
@@ -173,6 +174,15 @@ export class LiveSession {
 
   get toolCounter(): number {
     return ++this.counter;
+  }
+
+  /** Tools offered by this session's owning request; null follows the registry default. */
+  getToolDefs(): ToolDefinition[] | null {
+    return this.toolDefs;
+  }
+
+  setToolDefs(tools: ReadonlyArray<ToolDefinition>): void {
+    this.toolDefs = [...tools];
   }
 
   pendingCount(): number {
@@ -399,6 +409,10 @@ export class LiveSession {
     this.closed = true;
     if (this.parkTimer) clearTimeout(this.parkTimer);
     this.clearPending(new Error("Session closed"));
+    // Settle the attached step (if any) so a reader waiting on the stream
+    // wakes instead of hanging: the error surfaces, then the step finishes.
+    this.terminalError = new Error("Session closed");
+    this.endStep("stop");
     await this.muse.close();
   }
 }
@@ -411,6 +425,10 @@ export class MuseSessionRegistry {
   private readonly adapter: MuseHarnessAdapter;
   private readonly store: SessionStore | undefined;
   private tools: ToolDefinition[] = [];
+  /** One monotonic tool-call sequence for every session this registry owns. */
+  private toolSeq = 0;
+  /** Sessions currently being opened; concurrent `get()` calls share one. */
+  private readonly inflight = new Map<string, Promise<LiveSession>>();
 
   constructor(adapter: MuseHarnessAdapter, store?: SessionStore) {
     this.adapter = adapter;
@@ -440,13 +458,41 @@ export class MuseSessionRegistry {
     cwd: string,
     resumeFrom?: string,
     model?: string,
+    tools?: ReadonlyArray<ToolDefinition>,
   ): Promise<LiveSession> {
     const existing = this.sessions.get(openCodeSessionId);
     if (existing) {
       if (model !== undefined) await existing.setModel(model);
+      // The tool catalog belongs to the owning request, not the registry: a
+      // later request for another session must not change what this one lists.
+      if (tools !== undefined) existing.setToolDefs(tools);
       return existing;
     }
+    const running = this.inflight.get(openCodeSessionId);
+    if (running) {
+      const live = await running;
+      if (tools !== undefined) live.setToolDefs(tools);
+      return live;
+    }
+    // Check-then-create is async (storage, then the host), so without an
+    // in-flight entry two concurrent callers open two native sessions and
+    // only the last is tracked. Share one opening instead.
+    const task = this.open(openCodeSessionId, cwd, resumeFrom, model, tools);
+    this.inflight.set(openCodeSessionId, task);
+    try {
+      return await task;
+    } finally {
+      this.inflight.delete(openCodeSessionId);
+    }
+  }
 
+  private async open(
+    openCodeSessionId: string,
+    cwd: string,
+    resumeFrom?: string,
+    model?: string,
+    tools?: ReadonlyArray<ToolDefinition>,
+  ): Promise<LiveSession> {
     const own = await this.store?.get(openCodeSessionId);
     // A fork never reattaches to the source's native session; it starts fresh
     // and its first turn carries the full conversation as text.
@@ -454,11 +500,16 @@ export class MuseSessionRegistry {
 
     let live: LiveSession | undefined;
     const bridge: HarnessToolBridge = {
-      listTools: () => this.tools,
+      // Each live session lists its own request's tools. A registry-wide
+      // list would let a later request for another session (or a title
+      // request) change what this session offers mid-turn.
+      listTools: () => live?.getToolDefs() ?? this.tools,
       callTool: async (call) => {
         const current = live;
         if (!current) throw new Error("Session is not ready");
-        const id = `muse_tool_${current.toolCounter}`;
+        // Registry-wide sequence: per-session counters restart at 1, so a
+        // reseeded session could reuse an id OpenCode still has parked.
+        const id = `muse_tool_${++this.toolSeq}`;
         const result = new Promise<HarnessToolResult>((resolve, reject) => {
           current.pending.set(id, { id, name: call.name, input: call.input, resolve, reject });
         });
@@ -476,9 +527,15 @@ export class MuseSessionRegistry {
     });
     live = new LiveSession(openCodeSessionId, muse as MuseHarnessSession);
     if (seedFull) live.requestFullSeed();
+    if (tools !== undefined) live.setToolDefs(tools);
     this.sessions.set(openCodeSessionId, live);
     if (this.store) {
-      await this.store.set(openCodeSessionId, live.muse.nativeSessionId).catch(() => undefined);
+      await this.store
+        .set(openCodeSessionId, live.muse.nativeSessionId)
+        .catch((error) => {
+          // A lost resume mapping silently starts the next restart fresh.
+          console.warn("[opencode-muse] failed to persist session mapping:", error);
+        });
     }
     return live;
   }
@@ -513,6 +570,7 @@ export class MuseSessionRegistry {
     tools: ToolDefinition[] = [],
     model?: string,
   ): Promise<{ text: string; usage: Usage }> {
+    signal?.throwIfAborted();
     const session = await this.adapter.openSession({
       sessionId: `oneoff_${Date.now()}_${Math.random().toString(36).slice(2)}`,
       cwd,
@@ -526,31 +584,37 @@ export class MuseSessionRegistry {
       },
     });
     const events: HarnessEvent[] = [];
-    const terminal = new Promise<void>((resolve) => {
-      void (async () => {
-        for await (const event of session.subscribe()) {
-          events.push(event);
-          if (event.type === "turn.terminal") resolve();
-        }
-      })();
-    });
-    await session.startTurn({
-      turnId: `oneoff_turn_${Date.now()}`,
-      message: { content },
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<void>((_, reject) => {
+      onAbort = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        reject(new Error("aborted"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
     try {
+      const terminal = (async () => {
+        for await (const event of session.subscribe()) {
+          events.push(event);
+          if (event.type === "turn.terminal") return;
+        }
+      })();
+      await session.startTurn({
+        turnId: `oneoff_turn_${Date.now()}`,
+        message: { content },
+      });
       await Promise.race([
         terminal,
+        aborted,
         new Promise<void>((_, reject) => {
-          const timer = setTimeout(() => reject(new Error("one-off turn timed out")), 120_000);
+          timer = setTimeout(() => reject(new Error("one-off turn timed out")), 120_000);
           timer.unref?.();
-          signal?.addEventListener("abort", () => {
-            clearTimeout(timer);
-            reject(new Error("aborted"));
-          }, { once: true });
         }),
       ]);
     } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
       await session.close();
     }
     let text = "";

@@ -47,7 +47,11 @@ const toolBridge = {
   }),
 };
 
-describe("MuseHarnessAdapter conformance", () => {
+// Conformance drives a real `muse serve` host. It runs by default;
+// `MUSE_LIVE=0` skips it so unit coverage runs in isolation.
+const live = process.env.MUSE_LIVE === "0" ? describe.skip : describe;
+
+live("MuseHarnessAdapter conformance", () => {
   test(
     "passes the shared scenarios against a real muse serve host",
     async () => {

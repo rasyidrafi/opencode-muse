@@ -52,14 +52,30 @@ export function toToolResult(result: ToolResult): HarnessToolResult {
     } else if (output.type === "json" || output.type === "error-json") {
       text = JSON.stringify(output.value);
     } else {
-      text = String(output);
+      // Unknown shapes must stay readable: `String()` on an object only
+      // yields "[object Object]", and `undefined` must not become text.
+      text = stringifyUnknown(output);
     }
   } else {
-    text = String(output);
+    // Plain primitives (usually a bare string); `undefined` stays empty.
+    text = stringifyUnknown(output);
   }
   const isError =
     output?.type === "error-text" || output?.type === "error-json" || output?.type === "execution-denied";
   return { content: [{ type: "text", text }], isError };
+}
+
+/** Best-effort text for tool-result shapes the adapter does not model. */
+function stringifyUnknown(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string") return value;
+  try {
+    const json = JSON.stringify(value);
+    if (typeof json === "string") return json;
+  } catch {
+    // Fall through to String() below.
+  }
+  return String(value);
 }
 
 function functionTools(options: LanguageModelV3CallOptions): LanguageModelV3FunctionTool[] {
@@ -109,6 +125,8 @@ export class MuseLanguageModel implements LanguageModelV3 {
       ...(tool.description === undefined ? {} : { description: tool.description }),
       inputSchema: tool.inputSchema as Record<string, unknown>,
     }));
+    // The catalog travels with the owning session (see `get()`): the
+    // registry default is only a fallback for sessions opened without one.
     this.registry.setTools(toolDefs);
 
     if (kind !== "primary") {
@@ -121,14 +139,17 @@ export class MuseLanguageModel implements LanguageModelV3 {
       throw new Error("Muse model request is missing the session header");
     }
 
-    let live = await this.registry.get(sessionID, directory, forkSource, this.modelId);
+    let live = await this.registry.get(sessionID, directory, forkSource, this.modelId, toolDefs);
     let reseed = false;
     if (!live.isFresh && options.prompt.length < live.promptLength) {
       // OpenCode rewrote the history (compaction, rewind): the native session
       // still holds the old context, so recycle it and reseed from the full
-      // prompt below.
+      // prompt below. Only a shorter prompt triggers this; an equal-length
+      // rewrite would also leave stale context, but detecting it needs a
+      // content comparison the provider does not retain, and OpenCode's
+      // rewrites (compaction, rewind) shorten the history.
       await this.registry.close(sessionID);
-      live = await this.registry.get(sessionID, directory, forkSource, this.modelId);
+      live = await this.registry.get(sessionID, directory, forkSource, this.modelId, toolDefs);
       reseed = true;
     }
     if (live.isFresh) {
@@ -251,7 +272,10 @@ export class MuseLanguageModel implements LanguageModelV3 {
   ): Promise<LanguageModelV3StreamResult> {
     const content: Array<{ type: "text"; text: string }> = [];
     for (const message of options.prompt) {
-      if (message.role !== "system" && message.role !== "user") continue;
+      // Compaction and generate summarize the whole conversation. Assistant
+      // turns carry the work being summarized; skipping them (as system/user
+      // only filtering did) produces summaries that omit what Muse did.
+      if (message.role !== "system" && message.role !== "user" && message.role !== "assistant") continue;
       if (typeof message.content === "string") {
         content.push({ type: "text", text: message.content });
         continue;
@@ -261,6 +285,16 @@ export class MuseLanguageModel implements LanguageModelV3 {
       }
     }
     void kind;
+
+    // Cancelling the utility stream must stop the one-off turn: otherwise the
+    // native session runs detached until it finishes on its own.
+    const aborter = new AbortController();
+    const combinedSignal =
+      options.abortSignal !== undefined
+        ? AbortSignal.any([aborter.signal, options.abortSignal])
+        : aborter.signal;
+    const stopOnAbort = () => aborter.abort();
+    options.abortSignal?.addEventListener("abort", stopOnAbort, { once: true });
 
     let controller!: ReadableStreamDefaultController<LanguageModelV3StreamPart>;
     let resolveController!: () => void;
@@ -275,31 +309,51 @@ export class MuseLanguageModel implements LanguageModelV3 {
         resolveController();
       },
       cancel: () => {
+        aborter.abort();
         options.abortSignal?.throwIfAborted();
       },
     });
 
     void (async () => {
       await ready;
-      controller.enqueue({ type: "text-start", id: "utility-0" });
       try {
-        const result = await this.registry.runOnce(directory, content, options.abortSignal, tools, this.modelId);
-        controller.enqueue({ type: "text-delta", id: "utility-0", delta: result.text });
-        controller.enqueue({ type: "text-end", id: "utility-0" });
-        controller.enqueue({
-          type: "finish",
-          finishReason: { unified: "stop", raw: "stop" },
-          usage: toAIUsage(result.usage),
-        });
+        controller.enqueue({ type: "text-start", id: "utility-0" });
+      } catch {
+        return;
+      }
+      try {
+        const result = await this.registry.runOnce(directory, content, combinedSignal, tools, this.modelId);
+        if (aborter.signal.aborted || combinedSignal.aborted) return;
+        try {
+          controller.enqueue({ type: "text-delta", id: "utility-0", delta: result.text });
+          controller.enqueue({ type: "text-end", id: "utility-0" });
+          controller.enqueue({
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: toAIUsage(result.usage),
+          });
+        } catch {
+          // The stream was cancelled while the turn settled.
+        }
       } catch (error) {
-        controller.enqueue({ type: "error", error });
-        controller.enqueue({
-          type: "finish",
-          finishReason: { unified: "error", raw: "error" },
-          usage: toAIUsage({}),
-        });
+        if (aborter.signal.aborted || combinedSignal.aborted) return;
+        try {
+          controller.enqueue({ type: "error", error });
+          controller.enqueue({
+            type: "finish",
+            finishReason: { unified: "error", raw: "error" },
+            usage: toAIUsage({}),
+          });
+        } catch {
+          // The stream was cancelled while the turn settled.
+        }
       } finally {
-        controller.close();
+        options.abortSignal?.removeEventListener("abort", stopOnAbort);
+        try {
+          controller.close();
+        } catch {
+          // Already closed.
+        }
       }
     })();
 
