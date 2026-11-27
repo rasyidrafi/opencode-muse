@@ -217,6 +217,50 @@ describe("MuseHarnessSession turns", () => {
 });
 
 describe("LiveSession step settling", () => {
+  for (const timing of ["attached", "before attach", "between steps"] as const) {
+    test(`a failed turn reports its original error ${timing}`, async () => {
+      const { host } = fakeHost({ "turn/start": { turnId: "native-turn" } });
+      const session = MuseHarnessSession.fromNativeSession(host, { sessionId: "oc", cwd: "/tmp" }, "native");
+      const live = new LiveSession("oc", session);
+      const message = "API error 429: Subscription quota exhausted. Your usage window resets at 2026-11-16T05:31:03Z.";
+      try {
+        await session.startTurn({ turnId: "t1", message: { content: [{ type: "text", text: "hi" }] } });
+        live.setActiveTurn(true, "t1");
+        const step = fakeController();
+        if (timing === "attached") live.attach(step.controller);
+        if (timing === "between steps") {
+          const previous = fakeController();
+          live.attach(previous.controller);
+          live.emitToolCall({ toolCallId: "tc1", toolName: "lookup", input: {} });
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          expect(previous.closed()).toBe(true);
+        }
+        session.handleNotification({
+          method: "turn/completed",
+          params: {
+            turnId: "native-turn", sessionId: "native", terminal: "failed",
+            error: { kind: "modelError", message, retryable: false, quota: {} },
+          },
+        } satisfies MuseNotification);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        if (timing !== "attached") live.attach(step.controller);
+        const errors = step.parts.filter((part) => part.type === "error");
+        expect(errors).toHaveLength(1);
+        expect((errors[0]!.error as Error).message).toBe(message);
+        expect(step.parts.filter((part) => part.type === "finish")).toMatchObject([
+          { finishReason: { unified: "error", raw: "error" } },
+        ]);
+        expect(step.closed()).toBe(true);
+        // A delivered error must not leak into another step.
+        const next = fakeController();
+        live.attach(next.controller);
+        expect(next.parts.some((part) => part.type === "error")).toBe(false);
+      } finally {
+        await live.close();
+      }
+    });
+  }
+
   test("a finish buffered while detached closes the next step", async () => {
     const { host } = fakeHost({ "turn/start": { turnId: "native-turn" } });
     const session = MuseHarnessSession.fromNativeSession(host, { sessionId: "oc", cwd: "/tmp" }, "native");
